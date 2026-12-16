@@ -15,7 +15,7 @@ st.set_page_config(
     layout="wide",
 )
 
-# 內建台股主流權值、AI、航運、金融與熱門高股息 ETF 自選監控池
+# 內建台股主流權值、AI、航運、金融與熱門高股息 ETF 預設監控池
 DEFAULT_STOCK_MAP = {
     "2330": "台積電",
     "2317": "鴻海",
@@ -90,6 +90,106 @@ BEARISH_KEYWORDS = {
     "plunge": -2.0, "drop": -1.4, "fall": -1.3, "miss": -1.6, "downgrade": -1.6,
     "tariff": -1.6, "sanction": -1.7, "recession": -1.8, "inflation": -1.2, "bearish": -1.6,
 }
+
+
+def _parse_code_list(raw_text: str) -> list:
+    if not raw_text:
+        return []
+    tokens = (
+        str(raw_text)
+        .replace("\n", ",")
+        .replace("，", ",")
+        .replace("、", ",")
+        .replace(" ", ",")
+        .split(",")
+    )
+    cleaned = [t.strip().upper() for t in tokens if t.strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+def _init_watchlist_state():
+    """優先從網址記憶參數 (?wl=...) 載入自選股，若無則載入預設清單"""
+    if "watchlist_codes" not in st.session_state:
+        qp_wl = str(st.query_params.get("wl", "")).strip()
+        parsed_qp = _parse_code_list(qp_wl)
+        if parsed_qp:
+            st.session_state["watchlist_codes"] = parsed_qp
+            st.session_state["wl_from_url"] = True
+        else:
+            st.session_state["watchlist_codes"] = list(DEFAULT_STOCK_MAP.keys())
+            st.session_state["wl_from_url"] = False
+
+    if "watchlist_editor" not in st.session_state:
+        st.session_state["watchlist_editor"] = ", ".join(st.session_state["watchlist_codes"])
+
+
+def _sync_watchlist(new_codes: list, notice: str = ""):
+    """同步更新 Session 狀態、編輯框文字與網址記憶參數 (?wl=...)（於 callback 中呼叫，安全不衝突）"""
+    cleaned = list(dict.fromkeys([c.strip().upper() for c in new_codes if c.strip()]))
+    st.session_state["watchlist_codes"] = cleaned
+    st.session_state["watchlist_editor"] = ", ".join(cleaned)
+    st.session_state["wl_from_url"] = bool(cleaned)
+    if cleaned:
+        st.query_params["wl"] = ",".join(cleaned)
+    elif "wl" in st.query_params:
+        del st.query_params["wl"]
+    if notice:
+        st.session_state["wl_notice"] = notice
+
+
+def _cb_quick_add():
+    new_items = _parse_code_list(st.session_state.get("quick_add_input", ""))
+    if not new_items:
+        return
+    current = list(st.session_state.get("watchlist_codes", []))
+    added = [c for c in new_items if c not in current]
+    _sync_watchlist(
+        current + new_items,
+        notice=(
+            f"✅ 已加入「{'、'.join(added)}」並寫入目前網址！記得把更新後的網址重新「加到主畫面」或書籤，下次打開就不會不見。"
+            if added
+            else "ℹ️ 輸入的股票代號原本就已經在自選股清單裡了。"
+        ),
+    )
+    st.session_state["quick_add_input"] = ""
+
+
+def _cb_quick_remove():
+    to_remove = set(st.session_state.get("quick_remove_select", []))
+    if not to_remove:
+        return
+    current = list(st.session_state.get("watchlist_codes", []))
+    remaining = [c for c in current if c not in to_remove]
+    _sync_watchlist(
+        remaining,
+        notice=f"🗑️ 已移除「{'、'.join(sorted(to_remove))}」並更新網址記憶！記得重新將目前網址加入主畫面或書籤。",
+    )
+    st.session_state["quick_remove_select"] = []
+
+
+def _cb_add_from_single(code: str):
+    current = list(st.session_state.get("watchlist_codes", []))
+    if code not in current:
+        _sync_watchlist(
+            current + [code],
+            notice=f"⭐ 已將「{code}」加入自選股並寫入目前網址！記得將更新後的網址加入主畫面或書籤。",
+        )
+
+
+def _cb_save_and_scan():
+    parsed_now = _parse_code_list(st.session_state.get("watchlist_editor", ""))
+    _sync_watchlist(
+        parsed_now,
+        notice=f"💾 已儲存 {len(parsed_now)} 檔自選股到目前網址（?wl=...）！如要永久保留，請把目前網址重新加到手機主畫面或書籤。",
+    )
+    st.session_state["trigger_watch_scan"] = True
+
+
+def _cb_reset_default():
+    _sync_watchlist(
+        list(DEFAULT_STOCK_MAP.keys()),
+        notice="↩️ 已恢復預設 28 檔台股主流監控池，並同步更新網址。",
+    )
 
 
 def _to_float(val, default=None):
@@ -760,17 +860,15 @@ def predict_next_day(
     vol_ratio = float(latest["VolRatio"])
     bias20 = float(latest["Bias20"]) if pd.notna(latest["Bias20"]) else 0.0
 
-    # K 線實體與影線分析
     candle_range = max(high_p - low_p, close * 0.002)
     body = close - open_p
     upper_shadow = high_p - max(open_p, close)
     lower_shadow = min(open_p, close) - low_p
-    close_pos = (close - low_p) / candle_range  # 0=收最低, 1=收最高
+    close_pos = (close - low_p) / candle_range
 
-    tech_signal = 0.0  # -100 ~ +100
+    tech_signal = 0.0
     reasons = []
 
-    # 1. 當日 K 線形態判讀
     if chg_1d >= 9.3 and close_pos >= 0.85:
         tech_signal += 58.0
         reasons.append("今日強勢漲停鎖死，隔日延續衝高氣勢極強")
@@ -793,7 +891,6 @@ def predict_next_day(
         elif abs(chg_1d) <= 0.4 and vol_ratio < 0.85:
             reasons.append("縮量十字星狹幅整理")
 
-    # 2. 均線結構
     if close > ma5 > ma20 > ma60:
         tech_signal += 16.0
         reasons.append("四線多頭排列")
@@ -807,7 +904,6 @@ def predict_next_day(
         tech_signal -= 9.0
         reasons.append("跌破5日與月線")
 
-    # 3. KD(9,3,3) 動能
     if k > d and pk <= pd_val:
         tech_signal += 14.0
         reasons.append("KD黃金交叉")
@@ -819,7 +915,6 @@ def predict_next_day(
     elif k < d and k > 20:
         tech_signal -= 6.0
 
-    # 4. MACD 動能柱
     if hist > 0 and hist > prev_hist:
         tech_signal += 10.0
         reasons.append("MACD紅柱擴大")
@@ -827,7 +922,6 @@ def predict_next_day(
         tech_signal -= 10.0
         reasons.append("MACD綠柱擴大")
 
-    # 5. 布林通道與乖離修正
     if close > bb_up and vol_ratio >= 1.5 and chg_1d > 2.5:
         tech_signal += 10.0
         reasons.append("帶量突破布林上軌")
@@ -840,7 +934,6 @@ def predict_next_day(
 
     tech_signal = max(-100.0, min(100.0, tech_signal))
 
-    # 6. 結合當天全球消息與國際盤風向（依族群動態比重）
     macro_score = float((macro_pulse or {}).get("macro_score", 0.0))
     news_total = max(-100.0, min(100.0, macro_score * 0.65 + stock_news_score * 0.35))
 
@@ -848,8 +941,6 @@ def predict_next_day(
     w_global = dyn_weights.get("global_weight", 0.40)
     composite_signal = tech_signal * w_tech + news_total * w_global
 
-    # 換算成明日預估漲跌幅 (%)
-    # 基礎波動由 ATR% 決定，若處於極端連板動能則放大預期幅度
     if chg_1d >= 9.3 and composite_signal >= 35:
         pred_chg_pct = 9.7
     elif chg_1d <= -9.3 and composite_signal <= -35:
@@ -862,7 +953,6 @@ def predict_next_day(
     if is_tw:
         pred_chg_pct = round(max(-10.0, min(10.0, pred_chg_pct)), 2)
 
-    # 7 級明日預測分類與視覺樣式設定
     if pred_chg_pct >= 8.5:
         label = "🚀 漲停"
         short_tag = "漲停"
@@ -1323,7 +1413,6 @@ def analyze_stock(
             "規則判讀": note,
         })
 
-    # 1. 【巴菲特心法一：賺錢效率 ROE >= 15%】
     roe = info.get("returnOnEquity")
     if roe is not None:
         roe_pct = roe * 100
@@ -1335,7 +1424,6 @@ def analyze_stock(
         else:
             add_l("股東權益報酬率 (ROE)", "賺錢效率（近4季）", f"{roe_pct:.1f}%", -5, "資本回報效率偏弱")
 
-    # 2. 【巴菲特心法二：經濟護城河與定價權（毛利率 / 營業利益率）】
     gm = info.get("grossMargins")
     om = info.get("operatingMargins")
     if gm is not None or om is not None:
@@ -1353,7 +1441,6 @@ def analyze_stock(
         elif om_pct is not None and om_pct < 5 and not dyn_weights.get("is_financial"):
             add_l("護城河獲利能力", "經濟護城河（定價權）", margin_text, -4, "營業利益率偏薄，價格競爭壓力較大")
 
-    # 3. 【巴菲特心法三：低負債財務安全性（金融股自動豁免）】
     dte = info.get("debtToEquity")
     if dte is not None and not dyn_weights.get("is_financial"):
         dte_pct = dte if dte > 5 else dte * 100
@@ -1365,7 +1452,6 @@ def analyze_stock(
         elif dte_pct > 180:
             add_l("負債權益比 (D/E)", "低負債財務安全", f"{dte_pct:.1f}%", -6, "財務槓桿偏高，升息或景氣反轉時壓力較大")
 
-    # 4. 【巴菲特心法四：自由現金流含金量 (Free Cash Flow)】
     fcf = info.get("freeCashflow")
     mcap = info.get("marketCap")
     if fcf is not None:
@@ -1383,7 +1469,6 @@ def analyze_stock(
         else:
             add_l("自由現金流 (FCF)", "現金含金量（近4季）", "自由現金流為負", -5, "資本支出高或現金流出，需持續追蹤回收狀況")
 
-    # 5. 【巴菲特心法五：安全邊際（本益比 + 殖利率 + 52週／年線位階）】
     pe = info.get("trailingPE")
     if pe is not None and pe > 0:
         if pe <= 15:
@@ -1433,7 +1518,6 @@ def analyze_stock(
         if -8 <= bias60 <= 5:
             add_l("季線成本位階", "中期趨勢（60日季線）", f"乖離 {bias60:+.1f}%", 6, "貼近季線附近，適合分批布局")
 
-    # 6. 反向利用市場情緒（別人恐懼我貪婪：RSI 超賣買點）與長期波動穩健度
     rsi = float(latest["RSI14"])
     if rsi <= 42:
         add_l("RSI(14) 逆向買點", "別人恐懼我貪婪（14日）", f"{rsi:.1f}", 7, "市場情緒偏冷，巴菲特式分批低接良機")
@@ -1542,7 +1626,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
         row_heights=[0.74, 0.26],
     )
 
-    # 歷史 K 線（台股紅漲綠跌）
     fig.add_trace(
         go.Candlestick(
             x=dates,
@@ -1558,7 +1641,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
         col=1,
     )
 
-    # 布林通道
     if df_plot["BB_UP"].notna().any():
         fig.add_trace(
             go.Scatter(
@@ -1583,7 +1665,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
             col=1,
         )
 
-    # 均線
     for col, color, name in [
         ("MA5", "#ff9800", "MA5"),
         ("MA20", "#2196f3", "MA20"),
@@ -1602,7 +1683,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
                 col=1,
             )
 
-    # === 明日 K 線預測標記（小漲/大漲/小跌/大跌/持平/漲停/跌停） ===
     y_min_all = float(df_plot["Low"].min())
     y_max_all = float(df_plot["High"].max())
 
@@ -1617,7 +1697,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
         p_chg = tomorrow_pred["pred_chg_pct"]
         p_dir = tomorrow_pred["direction"]
 
-        # 1. 在最後一根 K 棒右側畫出「明日預測模擬 K 棒」
         fig.add_trace(
             go.Candlestick(
                 x=[next_x],
@@ -1640,7 +1719,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
             col=1,
         )
 
-        # 2. 在預測 K 棒上方／下方加上醒目圖形標記點
         if p_dir == "up":
             marker_y = p_high * 1.006
             ay_shift = -34
@@ -1669,7 +1747,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
             col=1,
         )
 
-        # 3. 加上帶背景色塊的預測文字標籤（清楚顯示 小漲/大漲/小跌/大跌/持平/漲停/跌停 與目標價）
         fig.add_annotation(
             x=next_x,
             y=marker_y,
@@ -1693,7 +1770,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
         y_min_all = min(y_min_all, p_low * 0.985)
         y_max_all = max(y_max_all, p_high * 1.015)
 
-    # 關鍵價位參考線
     fig.add_hline(
         y=zones["tp1"],
         line_dash="dash",
@@ -1725,7 +1801,6 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
         col=1,
     )
 
-    # 成交量柱狀圖
     fig.add_trace(
         go.Bar(x=dates, y=df_plot["Volume"], name="成交量", marker_color=vol_colors, showlegend=False),
         row=2,
@@ -1747,6 +1822,9 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred
     fig.update_xaxes(type="category", nticks=6)
     return fig
 
+
+# ================= 初始化自選股網址記憶狀態 =================
+_init_watchlist_state()
 
 # ================= 主畫面介面 =================
 h1, h2 = st.columns([4, 1])
@@ -1890,7 +1968,21 @@ with tab_single:
             tm = res["tomorrow_pred"]
             dw = res["dyn_weights"]
 
-            st.subheader(f"{res['name']}（{res['symbol']}） ｜ 資料日期：{res['date']}")
+            title_c1, title_c2 = st.columns([4, 1])
+            with title_c1:
+                st.subheader(f"{res['name']}（{res['symbol']}） ｜ 資料日期：{res['date']}")
+            with title_c2:
+                already_in = res["code"] in st.session_state["watchlist_codes"]
+                if already_in:
+                    st.button("✅ 已在自選股", disabled=True, use_container_width=True, key="in_wl_btn")
+                else:
+                    st.button(
+                        "⭐ 加入自選股",
+                        use_container_width=True,
+                        key="add_wl_from_single",
+                        on_click=_cb_add_from_single,
+                        args=(res["code"],),
+                    )
 
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("最新收盤／成交價", f"{res['close']}", f"{res['chg_pct']:+.2f}%")
@@ -1898,7 +1990,6 @@ with tab_single:
             c3.metric("🔥 短線評分（1~20日）", f"{res['short_score']} / 100")
             c4.metric("💎 長線評分（巴菲特價值）", f"{res['long_score']} / 100")
 
-            # === K 線圖（最右側直接標註明日 小漲/大漲/小跌/大跌/持平/漲停/跌停 模擬 K 棒與標籤） ===
             fig = plot_advanced_kline(
                 stock_data["df"],
                 f"{res['name']}（{res['symbol']}）K 線走勢與【明日預測：{tm['label']}】標記",
@@ -1908,7 +1999,6 @@ with tab_single:
             st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
             st.caption(f"🔮 **明日 K 線預測依據**：{tm['reason_summary']}（預估明日區間：{tm['pred_low']} ～ {tm['pred_high']}）")
 
-            # === 未來 5 個交易日上升率 vs 下跌率評估 ===
             st.markdown("### 🎲 未來 5 個交易日上升率 vs 下跌率評估（自動動態比重）")
             st.caption(
                 f"🤖 **自動判定族群**：`{dw['group_name']}` ｜ "
@@ -1949,7 +2039,6 @@ with tab_single:
                     else:
                         st.caption("近兩日無重大個股獨立新聞，消息面採中性權重。")
 
-            # 短線與長線操作推薦卡 + 巴菲特護城河標籤
             rec1, rec2 = st.columns(2)
             with rec1:
                 st.info(f"**短線操作推薦：{res['short_action']}**")
@@ -1959,7 +2048,6 @@ with tab_single:
             if res["buffett_pass_list"]:
                 st.caption("🏛️ **已通過的巴菲特價值心法指標**：" + " ｜ ".join(f"✅ {x}" for x in res["buffett_pass_list"]))
 
-            # 推薦入手價、出手價與高低點區間預測
             st.markdown("### 💰 推薦入手價／出手價 ＆ 高低點區間預測")
             p_col1, p_col2 = st.columns(2)
 
@@ -1989,23 +2077,64 @@ with tab_single:
             with d_tab2:
                 st.dataframe(pd.DataFrame(res["long_details"]), use_container_width=True, hide_index=True)
 
-# ----------------- Tab 3: 自選股短長線排行 -----------------
+# ----------------- Tab 3: 自選股短長線排行（網址記憶版） -----------------
 with tab_watch:
-    st.markdown("自訂你個人的核心自選股清單，一鍵算出明日預測標記、5 日上升率與短長線分數：")
-    custom_list = st.text_area(
-        "自選股清單（用逗號分隔）",
-        value=", ".join(DEFAULT_STOCK_MAP.keys()),
-        height=90,
+    src_badge = "🔗 已從專屬記憶網址載入" if st.session_state.get("wl_from_url") else "📋 目前為預設清單"
+    st.markdown(f"### ⭐ 我的自選股清單（共 **{len(st.session_state['watchlist_codes'])}** 檔 ｜ {src_badge}）")
+
+    if st.session_state.get("wl_notice"):
+        st.success(st.session_state.pop("wl_notice"))
+
+    # 1. 快速加入
+    add_c1, add_c2 = st.columns([3, 1])
+    with add_c1:
+        st.text_input(
+            "輸入股票代號快速加入（可一次輸入多檔，用空白或逗號隔開）",
+            placeholder="例如：2409 2383 006208",
+            key="quick_add_input",
+        )
+    with add_c2:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        st.button("➕ 加入並記憶", use_container_width=True, on_click=_cb_quick_add)
+
+    # 2. 快速移除（手機免手動刪逗號）
+    rem_c1, rem_c2 = st.columns([3, 1])
+    with rem_c1:
+        st.multiselect(
+            "點選想移除的自選股代號",
+            options=st.session_state["watchlist_codes"],
+            key="quick_remove_select",
+            placeholder="需要刪除股票時點這裡選取...",
+        )
+    with rem_c2:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        st.button("🗑️ 移除選取", use_container_width=True, on_click=_cb_quick_remove)
+
+    # 3. 完整文字編輯框
+    st.text_area(
+        "完整自選股清單（也可直接編輯文字，改完請點下方按鈕儲存並掃描）",
+        key="watchlist_editor",
+        height=82,
     )
 
-    if st.button("🚀 掃描我的自選股排行（含明日預測標記）", type="primary", use_container_width=True):
-        codes = tuple(
-            dict.fromkeys(
-                c.strip()
-                for c in custom_list.replace("\n", ",").replace("，", ",").split(",")
-                if c.strip()
-            )
+    btn_c1, btn_c2 = st.columns([3, 1])
+    with btn_c1:
+        st.button(
+            "💾 儲存清單並掃描排行（含明日預測標記）",
+            type="primary",
+            use_container_width=True,
+            on_click=_cb_save_and_scan,
         )
+    with btn_c2:
+        st.button("↩️ 恢復預設 28 檔", use_container_width=True, on_click=_cb_reset_default)
+
+    st.info(
+        "📌 **手機永久記憶步驟**：每次增減股票後，系統會自動把你的清單寫入目前網址列（後方出現 `?wl=...`）。\n"
+        "增減完成後，只要點手機瀏覽器右上角 **「⋮」→「加到主畫面」**（或加入書籤），之後都從那個**新圖示**開啟，自選股就會永久記住不會再消失！"
+    )
+
+    if st.session_state.pop("trigger_watch_scan", False):
+        codes = tuple(st.session_state["watchlist_codes"])
         name_pairs = ()
         if not daily_df.empty:
             sub_names = daily_df[daily_df["代號"].isin(codes)]
@@ -2091,7 +2220,7 @@ with tab_watch:
                 hide_index=True,
             )
     else:
-        st.info("👆 點擊上方按鈕，即可產生自選股的明日預測標記、5 日上升率與短長線排行榜。")
+        st.caption("👆 點擊上方「💾 儲存清單並掃描排行」，即可產生自選股的明日預測標記、5 日上升率與短長線排行榜。")
 
 # ----------------- Tab 4: 全市場成交量＆資金排行 -----------------
 with tab_vol:
