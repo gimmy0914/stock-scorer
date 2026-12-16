@@ -10,7 +10,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 st.set_page_config(
-    page_title="台股每日排行與 5 日漲跌機率評估系統",
+    page_title="台股巴菲特價值＆明日K線預測評分系統",
     page_icon="📈",
     layout="wide",
 )
@@ -63,7 +63,7 @@ DEFENSIVE_FIN_CODES = {
     "5876", "2412", "3045", "4904", "1216", "2912", "9917", "9945",
 }
 
-# 重大總經與法說事件關鍵字（偵測到時自動提高全球消息權重）
+# 重大總經與法說事件關鍵字
 EVENT_TIMING_KEYWORDS = [
     "聯準會", "FOMC", "降息", "升息", "鮑爾", "CPI", "非農", "PCE",
     "關稅", "制裁", "禁令", "法說", "財報", "財測", "輝達", "NVIDIA",
@@ -130,14 +130,7 @@ def classify_dynamic_weights(
     stock_news: list = None,
 ) -> dict:
     """
-    自動判斷【標的所屬族群】與【當天市場時機】，動態計算 K 線趨勢 vs 全球消息的最佳比重：
-    - 基礎族群比重：
-      1. 內需金融／高股息 ETF：K線 75% ： 全球消息 25%
-      2. AI／半導體與大型電子權值：K線 55% ： 全球消息 45%
-      3. 一般波段／傳產／航運股：K線 65% ： 全球消息 35%
-    - 時機自動微調：
-      偵測到美股／費半劇烈波動、VIX 恐慌飆升、或重大總經／法說／關稅新聞時，
-      自動把全球消息權重再上調 +8% ~ +15%（K線權重同步下調，保持總和 100%）。
+    自動判斷【標的所屬族群】與【當天市場時機】，動態計算 K 線趨勢 vs 全球消息的最佳比重。
     """
     c = str(code).strip().upper().replace(".TW", "").replace(".TWO", "")
     n = str(name or "").strip()
@@ -146,15 +139,20 @@ def classify_dynamic_weights(
     sector = str(info.get("sector", "")).lower()
     industry = str(info.get("industry", "")).lower()
 
-    # 1. 自動判斷族群與基礎比重
-    if c.startswith("00") or q_type == "ETF" or "ETF" in n.upper():
+    is_etf = c.startswith("00") or q_type == "ETF" or "ETF" in n.upper()
+    is_financial = (
+        c in DEFENSIVE_FIN_CODES
+        or (len(c) == 4 and c.startswith(("28", "58")))
+        or any(k in n for k in ["金控", "銀行", "產險", "人壽"])
+        or "financial" in sector
+    )
+
+    if is_etf:
         group_name = "高股息／市值型 ETF"
         base_tech_w = 0.75
     elif (
-        c in DEFENSIVE_FIN_CODES
-        or (len(c) == 4 and c.startswith(("28", "58")))
-        or any(k in n for k in ["金控", "銀行", "產險", "人壽", "中華電", "台灣大", "遠傳", "統一超"])
-        or "financial" in sector
+        is_financial
+        or any(k in n for k in ["中華電", "台灣大", "遠傳", "統一超"])
         or "utilities" in sector
     ):
         group_name = "內需金融／防禦型"
@@ -171,7 +169,6 @@ def classify_dynamic_weights(
         group_name = "一般波段／傳產航運"
         base_tech_w = 0.65
 
-    # 2. 自動判斷當天市場時機（國際盤劇烈波動 / VIX / 重大事件新聞）
     timing_reasons = []
     news_boost = 0.0
     quotes = (macro_pulse or {}).get("quotes", {})
@@ -190,7 +187,6 @@ def classify_dynamic_weights(
         news_boost += 0.07
         timing_reasons.append(f"VIX 恐慌指數偏高({vix_price})")
 
-    # 檢查當天全球新聞與個股新聞是否含重大總經／法說／政策關鍵字
     all_titles = [x.get("title", "") for x in (macro_pulse or {}).get("global_news", [])]
     if stock_news:
         all_titles.extend([x.get("title", "") for x in stock_news])
@@ -203,12 +199,11 @@ def classify_dynamic_weights(
 
     if len(matched_events) >= 2:
         news_boost += 0.07
-        timing_reasons.append(f"重大事件焦點({ '、'.join(matched_events[:3]) })")
+        timing_reasons.append(f"重大事件焦點({'、'.join(matched_events[:3])})")
     elif len(matched_events) == 1:
         news_boost += 0.04
         timing_reasons.append(f"事件關注({matched_events[0]})")
 
-    # 限制單日最大動態調整幅度在 +15% 以內，避免失衡
     news_boost = min(0.15, news_boost)
     final_tech_w = round(max(0.40, min(0.80, base_tech_w - news_boost)), 2)
     final_global_w = round(1.0 - final_tech_w, 2)
@@ -223,6 +218,8 @@ def classify_dynamic_weights(
 
     return {
         "group_name": group_name,
+        "is_etf": is_etf,
+        "is_financial": is_financial,
         "timing_label": timing_label,
         "tech_weight": final_tech_w,
         "global_weight": final_global_w,
@@ -399,7 +396,6 @@ def fetch_global_market_pulse():
     else:
         news_score = 0.0
 
-    # 全球消息內部採約 65% 國際指數價格 + 35% 頭條新聞情緒（相當於整體約 25% : 15% 比例）
     macro_score = max(-100.0, min(100.0, idx_score * 0.65 + news_score * 0.35))
 
     return {
@@ -725,16 +721,227 @@ def fetch_batch_scan(codes_tuple: tuple, name_map_items: tuple = ()):
     return results
 
 
+def predict_next_day(
+    df: pd.DataFrame,
+    symbol: str,
+    dyn_weights: dict,
+    macro_pulse: dict = None,
+    stock_news_score: float = 0.0,
+) -> dict:
+    """
+    依據 K 線形態、均線結構、KD、MACD、布林通道、量價關係，並結合當天國際盤與消息面，
+    預測明日（T+1）走勢方向與預估價位，輸出 7 級明確標記：
+    【🚀 漲停 / 🔥 大漲 / 📈 小漲 / ➖ 持平 / 📉 小跌 / ❄️ 大跌 / 🛑 跌停】
+    """
+    latest = df.iloc[-1]
+    prev = df.iloc[-2]
+    open_p = float(latest["Open"])
+    high_p = float(latest["High"])
+    low_p = float(latest["Low"])
+    close = float(latest["Close"])
+    prev_close = float(prev["Close"])
+    chg_1d = ((close - prev_close) / prev_close * 100) if prev_close > 0 else 0.0
+
+    atr = float(latest["ATR14"]) if pd.notna(latest["ATR14"]) and latest["ATR14"] > 0 else close * 0.022
+    atr_pct = (atr / close * 100) if close > 0 else 2.2
+    atr_pct = max(0.8, min(6.5, atr_pct))
+
+    ma5 = float(latest["MA5"]) if pd.notna(latest["MA5"]) else close
+    ma20 = float(latest["MA20"]) if pd.notna(latest["MA20"]) else close
+    ma60 = float(latest["MA60"]) if pd.notna(latest["MA60"]) else close
+    bb_up = float(latest["BB_UP"]) if pd.notna(latest["BB_UP"]) else close + 2 * atr
+    bb_low = float(latest["BB_LOW"]) if pd.notna(latest["BB_LOW"]) else max(0.01, close - 2 * atr)
+
+    k, d = float(latest["K"]), float(latest["D"])
+    pk, pd_val = float(prev["K"]), float(prev["D"])
+    hist = float(latest["MACD_HIST"]) if pd.notna(latest["MACD_HIST"]) else 0.0
+    prev_hist = float(prev["MACD_HIST"]) if pd.notna(prev["MACD_HIST"]) else 0.0
+    rsi = float(latest["RSI14"])
+    vol_ratio = float(latest["VolRatio"])
+    bias20 = float(latest["Bias20"]) if pd.notna(latest["Bias20"]) else 0.0
+
+    # K 線實體與影線分析
+    candle_range = max(high_p - low_p, close * 0.002)
+    body = close - open_p
+    upper_shadow = high_p - max(open_p, close)
+    lower_shadow = min(open_p, close) - low_p
+    close_pos = (close - low_p) / candle_range  # 0=收最低, 1=收最高
+
+    tech_signal = 0.0  # -100 ~ +100
+    reasons = []
+
+    # 1. 當日 K 線形態判讀
+    if chg_1d >= 9.3 and close_pos >= 0.85:
+        tech_signal += 58.0
+        reasons.append("今日強勢漲停鎖死，隔日延續衝高氣勢極強")
+    elif chg_1d <= -9.3 and close_pos <= 0.15:
+        tech_signal -= 58.0
+        reasons.append("今日恐慌跌停鎖死，隔日慣性低開風險極高")
+    else:
+        if body > 0 and close_pos >= 0.78 and vol_ratio >= 1.3:
+            tech_signal += 22.0
+            reasons.append("帶量實心紅K收高")
+        elif body < 0 and close_pos <= 0.22 and vol_ratio >= 1.3:
+            tech_signal -= 22.0
+            reasons.append("帶量長黑收低")
+        elif lower_shadow > abs(body) * 1.8 and lower_shadow / candle_range >= 0.45:
+            tech_signal += 14.0
+            reasons.append("K線長下影線低接買盤強")
+        elif upper_shadow > abs(body) * 1.8 and upper_shadow / candle_range >= 0.45 and bias20 > 5:
+            tech_signal -= 15.0
+            reasons.append("高檔長上影線遇壓")
+        elif abs(chg_1d) <= 0.4 and vol_ratio < 0.85:
+            reasons.append("縮量十字星狹幅整理")
+
+    # 2. 均線結構
+    if close > ma5 > ma20 > ma60:
+        tech_signal += 16.0
+        reasons.append("四線多頭排列")
+    elif close > ma5 and close > ma20:
+        tech_signal += 9.0
+        reasons.append("站穩5日與月線")
+    elif close < ma5 < ma20 < ma60:
+        tech_signal -= 16.0
+        reasons.append("空頭排列反壓")
+    elif close < ma5 and close < ma20:
+        tech_signal -= 9.0
+        reasons.append("跌破5日與月線")
+
+    # 3. KD(9,3,3) 動能
+    if k > d and pk <= pd_val:
+        tech_signal += 14.0
+        reasons.append("KD黃金交叉")
+    elif k < d and pk >= pd_val:
+        tech_signal -= 14.0
+        reasons.append("KD死亡交叉")
+    elif k > d and k < 82:
+        tech_signal += 6.0
+    elif k < d and k > 20:
+        tech_signal -= 6.0
+
+    # 4. MACD 動能柱
+    if hist > 0 and hist > prev_hist:
+        tech_signal += 10.0
+        reasons.append("MACD紅柱擴大")
+    elif hist < 0 and hist < prev_hist:
+        tech_signal -= 10.0
+        reasons.append("MACD綠柱擴大")
+
+    # 5. 布林通道與乖離修正
+    if close > bb_up and vol_ratio >= 1.5 and chg_1d > 2.5:
+        tech_signal += 10.0
+        reasons.append("帶量突破布林上軌")
+    elif bias20 > 13:
+        tech_signal -= 12.0
+        reasons.append("正乖離過大防回檔")
+    elif close <= bb_low and rsi < 32:
+        tech_signal += 8.0
+        reasons.append("觸及布林下軌超賣反彈")
+
+    tech_signal = max(-100.0, min(100.0, tech_signal))
+
+    # 6. 結合當天全球消息與國際盤風向（依族群動態比重）
+    macro_score = float((macro_pulse or {}).get("macro_score", 0.0))
+    news_total = max(-100.0, min(100.0, macro_score * 0.65 + stock_news_score * 0.35))
+
+    w_tech = dyn_weights.get("tech_weight", 0.60)
+    w_global = dyn_weights.get("global_weight", 0.40)
+    composite_signal = tech_signal * w_tech + news_total * w_global
+
+    # 換算成明日預估漲跌幅 (%)
+    # 基礎波動由 ATR% 決定，若處於極端連板動能則放大預期幅度
+    if chg_1d >= 9.3 and composite_signal >= 35:
+        pred_chg_pct = 9.7
+    elif chg_1d <= -9.3 and composite_signal <= -35:
+        pred_chg_pct = -9.7
+    else:
+        raw_pct = (composite_signal / 42.0) * atr_pct * 1.15
+        pred_chg_pct = round(max(-9.8, min(9.8, raw_pct)), 2)
+
+    is_tw = symbol.endswith(".TW") or symbol.endswith(".TWO")
+    if is_tw:
+        pred_chg_pct = round(max(-10.0, min(10.0, pred_chg_pct)), 2)
+
+    # 7 級明日預測分類與視覺樣式設定
+    if pred_chg_pct >= 8.5:
+        label = "🚀 漲停"
+        short_tag = "漲停"
+        color = "#d50000"
+        symbol_shape = "star"
+        direction = "up"
+    elif pred_chg_pct >= 2.8:
+        label = "🔥 大漲"
+        short_tag = "大漲"
+        color = "#ef5350"
+        symbol_shape = "triangle-up"
+        direction = "up"
+    elif pred_chg_pct >= 0.6:
+        label = "📈 小漲"
+        short_tag = "小漲"
+        color = "#ff7043"
+        symbol_shape = "triangle-up"
+        direction = "up"
+    elif pred_chg_pct > -0.6:
+        label = "➖ 持平"
+        short_tag = "持平"
+        color = "#ffa726"
+        symbol_shape = "diamond"
+        direction = "flat"
+    elif pred_chg_pct > -2.8:
+        label = "📉 小跌"
+        short_tag = "小跌"
+        color = "#26a69a"
+        symbol_shape = "triangle-down"
+        direction = "down"
+    elif pred_chg_pct > -8.5:
+        label = "❄️ 大跌"
+        short_tag = "大跌"
+        color = "#00897b"
+        symbol_shape = "triangle-down"
+        direction = "down"
+    else:
+        label = "🛑 跌停"
+        short_tag = "跌停"
+        color = "#004d40"
+        symbol_shape = "x"
+        direction = "down"
+
+    pred_close = round(close * (1.0 + pred_chg_pct / 100.0), 2)
+    pred_open = round(close * (1.0 + (pred_chg_pct * 0.35) / 100.0), 2)
+    half_spread = max(atr * 0.45, abs(pred_close - pred_open) * 0.35, close * 0.004)
+    pred_high = round(max(pred_open, pred_close) + half_spread, 2)
+    pred_low = round(max(0.01, min(pred_open, pred_close) - half_spread), 2)
+
+    if is_tw:
+        limit_up_p = round(close * 1.10, 2)
+        limit_dn_p = round(close * 0.90, 2)
+        pred_close = min(limit_up_p, max(limit_dn_p, pred_close))
+        pred_high = min(limit_up_p, max(pred_close, pred_high))
+        pred_low = max(limit_dn_p, min(pred_close, pred_low))
+
+    reason_summary = "、".join(reasons[:4]) if reasons else "均線與指標中性整理"
+
+    return {
+        "label": label,
+        "short_tag": short_tag,
+        "direction": direction,
+        "color": color,
+        "symbol_shape": symbol_shape,
+        "pred_chg_pct": pred_chg_pct,
+        "pred_open": pred_open,
+        "pred_high": pred_high,
+        "pred_low": pred_low,
+        "pred_close": pred_close,
+        "reason_summary": reason_summary,
+    }
+
+
 def calc_5d_probability(
     df: pd.DataFrame,
     macro_pulse: dict,
     dyn_weights: dict,
     stock_news_score: float = 0.0,
 ) -> dict:
-    """
-    綜合【K線技術趨勢 + 過去15個月相似型態5日實際勝率】與【當天全球指數 & 全球/個股新聞情緒】，
-    並依自動判定的【族群與市場時機動態比重】加權計算未來 5 日上升率（%）與下跌率（%）。
-    """
     latest = df.iloc[-1]
     prev = df.iloc[-2]
     close = float(latest["Close"])
@@ -748,7 +955,6 @@ def calc_5d_probability(
     vol_ratio = float(latest["VolRatio"])
     bias20 = float(latest["Bias20"]) if pd.notna(latest["Bias20"]) else 0.0
 
-    # --- 1. 歷史相似型態回測 ---
     fwd_5d = df["Close"].shift(-5) / df["Close"] - 1.0
     valid_mask = fwd_5d.notna() & df["MA20"].notna()
     hist_win_rate = 52.0
@@ -765,7 +971,6 @@ def calc_5d_probability(
             sample_count = len(matched)
             hist_win_rate = float((matched > 0).mean() * 100)
 
-    # --- 2. K線技術趨勢動能機率 (0~100%) ---
     tech_prob = 50.0
     tech_notes = []
 
@@ -814,13 +1019,11 @@ def calc_5d_probability(
     tech_combined_prob = tech_prob * 0.65 + hist_win_rate * 0.35
     tech_combined_prob = max(18.0, min(84.0, tech_combined_prob))
 
-    # --- 3. 當天全球消息與國際盤連動機率 (0~100%) ---
     macro_score = float(macro_pulse.get("macro_score", 0.0)) if macro_pulse else 0.0
     combined_news_score = macro_score * 0.65 + stock_news_score * 0.35
     global_prob = 50.0 + (combined_news_score / 100.0) * 28.0
     global_prob = max(20.0, min(80.0, global_prob))
 
-    # --- 4. 套用自動判定的動態權重 ---
     w_tech = dyn_weights["tech_weight"]
     w_global = dyn_weights["global_weight"]
 
@@ -828,7 +1031,6 @@ def calc_5d_probability(
     up_prob = max(12.0, min(88.0, up_prob))
     down_prob = round(100.0 - up_prob, 1)
 
-    # --- 5. 估算 5 日預期報酬區間與強勢漲跌尾端機率 ---
     daily_rets = df["Close"].pct_change().dropna().tail(30)
     sigma_5d = float(daily_rets.std() * math.sqrt(5) * 100) if len(daily_rets) >= 5 else 4.5
     sigma_5d = max(1.8, min(18.0, sigma_5d))
@@ -1003,6 +1205,13 @@ def analyze_stock(
         dyn_weights=dyn_weights,
         stock_news_score=stock_news_score,
     )
+    tomorrow_pred = predict_next_day(
+        df,
+        symbol=data["symbol"],
+        dyn_weights=dyn_weights,
+        macro_pulse=macro_pulse or {},
+        stock_news_score=stock_news_score,
+    )
 
     # ================= A. 短線評分（1～20 交易日動能 + 60 日趨勢） =================
     s_score = 50
@@ -1097,109 +1306,159 @@ def analyze_stock(
     else:
         short_action = "🛑 偏弱避開（嚴守停損）"
 
-    # ================= B. 長線評分（60～250 交易日年線位階與基本面） =================
-    l_score = 50
+    # ================= B. 長線評分（融入巴菲特六大價值心法 + 60~250 日安全邊際） =================
+    l_score = 48
     l_details = []
+    buffett_pass_list = []
 
-    def add_l(item, horizon, val, pts, note):
+    def add_l(item, pillar, val, pts, note):
         nonlocal l_score
         l_score += pts
         sign = f"+{pts}" if pts > 0 else str(pts)
         l_details.append({
             "長線因子": item,
-            "觀察週期": horizon,
+            "巴菲特心法／週期": pillar,
             "目前數值": val,
             "加減分": sign,
             "規則判讀": note,
         })
 
+    # 1. 【巴菲特心法一：賺錢效率 ROE >= 15%】
+    roe = info.get("returnOnEquity")
+    if roe is not None:
+        roe_pct = roe * 100
+        if roe_pct >= 15:
+            add_l("股東權益報酬率 (ROE)", "賺錢效率（近4季）", f"{roe_pct:.1f}%", 10, "符合巴菲特 ≥15% 黃金標準，資本回報率極優")
+            buffett_pass_list.append(f"高ROE({roe_pct:.1f}%)")
+        elif roe_pct >= 10:
+            add_l("股東權益報酬率 (ROE)", "賺錢效率（近4季）", f"{roe_pct:.1f}%", 5, "ROE 穩健達標")
+        else:
+            add_l("股東權益報酬率 (ROE)", "賺錢效率（近4季）", f"{roe_pct:.1f}%", -5, "資本回報效率偏弱")
+
+    # 2. 【巴菲特心法二：經濟護城河與定價權（毛利率 / 營業利益率）】
+    gm = info.get("grossMargins")
+    om = info.get("operatingMargins")
+    if gm is not None or om is not None:
+        gm_pct = (gm * 100) if gm is not None else None
+        om_pct = (om * 100) if om is not None else None
+        margin_text = " / ".join(
+            ([f"毛利 {gm_pct:.1f}%"] if gm_pct is not None else [])
+            + ([f"營益 {om_pct:.1f}%"] if om_pct is not None else [])
+        )
+        if (gm_pct is not None and gm_pct >= 40) or (om_pct is not None and om_pct >= 20):
+            add_l("護城河獲利能力", "經濟護城河（定價權）", margin_text, 9, "高毛利／高營益率，具備強大品牌或技術護城河")
+            buffett_pass_list.append("寬廣護城河高毛利")
+        elif (gm_pct is not None and gm_pct >= 25) or (om_pct is not None and om_pct >= 12):
+            add_l("護城河獲利能力", "經濟護城河（定價權）", margin_text, 5, "獲利率穩健，具一定產業競爭力")
+        elif om_pct is not None and om_pct < 5 and not dyn_weights.get("is_financial"):
+            add_l("護城河獲利能力", "經濟護城河（定價權）", margin_text, -4, "營業利益率偏薄，價格競爭壓力較大")
+
+    # 3. 【巴菲特心法三：低負債財務安全性（金融股自動豁免）】
+    dte = info.get("debtToEquity")
+    if dte is not None and not dyn_weights.get("is_financial"):
+        dte_pct = dte if dte > 5 else dte * 100
+        if dte_pct <= 50:
+            add_l("負債權益比 (D/E)", "低負債財務安全", f"{dte_pct:.1f}%", 7, "低負債堡壘型體質，抗景氣寒冬能力極強")
+            buffett_pass_list.append("低負債穩健體質")
+        elif dte_pct <= 100:
+            add_l("負債權益比 (D/E)", "低負債財務安全", f"{dte_pct:.1f}%", 3, "負債比例合理可控")
+        elif dte_pct > 180:
+            add_l("負債權益比 (D/E)", "低負債財務安全", f"{dte_pct:.1f}%", -6, "財務槓桿偏高，升息或景氣反轉時壓力較大")
+
+    # 4. 【巴菲特心法四：自由現金流含金量 (Free Cash Flow)】
+    fcf = info.get("freeCashflow")
+    mcap = info.get("marketCap")
+    if fcf is not None:
+        if fcf > 0:
+            if mcap and mcap > 0:
+                fcf_yield = fcf / mcap * 100
+                if fcf_yield >= 4.5:
+                    add_l("自由現金流 (FCF)", "現金含金量（近4季）", f"FCF殖利率 {fcf_yield:.1f}%", 8, "本業產生充沛可支配現金，配息與再投資底氣足")
+                    buffett_pass_list.append("充沛自由現金流")
+                else:
+                    add_l("自由現金流 (FCF)", "現金含金量（近4季）", f"正現金流（{fcf_yield:.1f}%）", 4, "自由現金流為正，獲利具備實質現金支撐")
+                    buffett_pass_list.append("正向自由現金流")
+            else:
+                add_l("自由現金流 (FCF)", "現金含金量（近4季）", "自由現金流為正", 4, "本業現金流入大於資本支出")
+        else:
+            add_l("自由現金流 (FCF)", "現金含金量（近4季）", "自由現金流為負", -5, "資本支出高或現金流出，需持續追蹤回收狀況")
+
+    # 5. 【巴菲特心法五：安全邊際（本益比 + 殖利率 + 52週／年線位階）】
+    pe = info.get("trailingPE")
+    if pe is not None and pe > 0:
+        if pe <= 15:
+            add_l("本益比 (PE)", "安全邊際估值（近4季）", f"{pe:.1f} 倍", 8, "估值低於市場均值，具備充足安全邊際")
+            buffett_pass_list.append(f"合理估值(PE {pe:.1f})")
+        elif pe <= 22:
+            add_l("本益比 (PE)", "安全邊際估值（近4季）", f"{pe:.1f} 倍", 4, "估值處於合理區間")
+        elif pe > 35:
+            add_l("本益比 (PE)", "安全邊際估值（近4季）", f"{pe:.1f} 倍", -7, "估值偏貴，安全邊際不足")
+
+    if div_yield is not None:
+        if div_yield >= 6.0:
+            add_l("現金殖利率", "股息保護（近12個月）", f"{div_yield:.2f}%", 14, "高息保護傘極強，適合長抱複利")
+        elif div_yield >= 4.5:
+            add_l("現金殖利率", "股息保護（近12個月）", f"{div_yield:.2f}%", 9, "配息穩健優於大盤均值")
+        elif div_yield >= 3.0:
+            add_l("現金殖利率", "股息保護（近12個月）", f"{div_yield:.2f}%", 4, "具備基本股息緩衝")
+        else:
+            add_l("現金殖利率", "股息保護（近12個月）", f"{div_yield:.2f}%", -2, "偏成長型低配息，重資本利得")
+
     pos_52w = zones["pos_52w"]
     if 15 <= pos_52w <= 45:
-        add_l("52週價格位階", "近 250 交易日（1年）", f"{pos_52w:.1f}%（低檔區）", 14, "處於近一年相對低基期，長線安全邊際高")
+        add_l("52週價格位階", "安全邊際（近250日）", f"{pos_52w:.1f}%（低檔區）", 12, "處於近一年相對低基期，符合買低安全邊際")
+        buffett_pass_list.append("低位階安全邊際")
     elif 45 < pos_52w <= 70:
-        add_l("52週價格位階", "近 250 交易日（1年）", f"{pos_52w:.1f}%（中段區）", 6, "處於合理成長區間，適合定期定額")
+        add_l("52週價格位階", "安全邊際（近250日）", f"{pos_52w:.1f}%（中段區）", 5, "處於合理成長區間，適合定期定額")
     elif pos_52w > 88:
-        add_l("52週價格位階", "近 250 交易日（1年）", f"{pos_52w:.1f}%（高檔區）", -10, "接近一年新高，長線不建議大筆追買")
+        add_l("52週價格位階", "安全邊際（近250日）", f"{pos_52w:.1f}%（高檔區）", -9, "接近一年新高，長線不建議大筆追買")
     elif pos_52w < 15:
-        add_l("52週價格位階", "近 250 交易日（1年）", f"{pos_52w:.1f}%（破底區）", -4, "接近一年低點，須確認基本面未衰退再分批接")
+        add_l("52週價格位階", "安全邊際（近250日）", f"{pos_52w:.1f}%（破底區）", -3, "接近一年低點，確認基本面無虞後分批接")
     else:
-        add_l("52週價格位階", "近 250 交易日（1年）", f"{pos_52w:.1f}%（中高檔）", 0, "位階略偏高，建議逢回再加碼")
+        add_l("52週價格位階", "安全邊際（近250日）", f"{pos_52w:.1f}%（中高檔）", 0, "位階略偏高，建議逢回再加碼")
 
     ma240 = latest["MA240"]
     bias60 = latest["Bias60"]
     if pd.notna(ma240):
         bias240 = latest["Bias240"]
         if -5 <= bias240 <= 12:
-            add_l("年線成本位階", "近 240 交易日（年線）", f"乖離 {bias240:+.1f}%", 10, "股價貼近年線平均成本，長線布局勝率高")
+            add_l("年線成本位階", "長期趨勢（240日年線）", f"乖離 {bias240:+.1f}%", 8, "股價貼近年線平均成本，長線布局勝率高")
         elif bias240 > 25:
-            add_l("年線成本位階", "近 240 交易日（年線）", f"乖離 {bias240:+.1f}%", -10, "大幅高於年線成本，長線獲利了結賣壓較重")
+            add_l("年線成本位階", "長期趨勢（240日年線）", f"乖離 {bias240:+.1f}%", -9, "大幅高於年線成本，長線獲利了結賣壓較重")
         elif bias240 < -15:
-            add_l("年線成本位階", "近 240 交易日（年線）", f"乖離 {bias240:+.1f}%", -5, "跌深遠離年線，適合慢慢左側分批觀察")
+            add_l("年線成本位階", "長期趨勢（240日年線）", f"乖離 {bias240:+.1f}%", -4, "跌深遠離年線，適合左側分批觀察")
         else:
-            add_l("年線成本位階", "近 240 交易日（年線）", f"乖離 {bias240:+.1f}%", 4, "維持長線多頭軌道")
+            add_l("年線成本位階", "長期趨勢（240日年線）", f"乖離 {bias240:+.1f}%", 3, "維持長線多頭軌道")
     elif pd.notna(bias60):
         if -8 <= bias60 <= 5:
-            add_l("季線成本位階", "近 60 交易日（季線）", f"乖離 {bias60:+.1f}%", 8, "貼近季線附近，適合分批布局")
-        else:
-            add_l("季線成本位階", "近 60 交易日（季線）", f"乖離 {bias60:+.1f}%", 0, "依季線乖離正常波動")
+            add_l("季線成本位階", "中期趨勢（60日季線）", f"乖離 {bias60:+.1f}%", 6, "貼近季線附近，適合分批布局")
 
-    if div_yield is not None:
-        if div_yield >= 6.0:
-            add_l("現金殖利率", "近 12 個月配息", f"{div_yield:.2f}%", 16, "高息保護傘極強，適合長抱領息")
-        elif div_yield >= 4.5:
-            add_l("現金殖利率", "近 12 個月配息", f"{div_yield:.2f}%", 11, "配息穩健優於定存與大盤均值")
-        elif div_yield >= 3.0:
-            add_l("現金殖利率", "近 12 個月配息", f"{div_yield:.2f}%", 5, "具備基本股息緩衝")
-        else:
-            add_l("現金殖利率", "近 12 個月配息", f"{div_yield:.2f}%", -3, "偏成長型低配息，重價差非領息")
-
-    pe = info.get("trailingPE")
-    roe = info.get("returnOnEquity")
-    if pe is not None and pe > 0:
-        if pe <= 15:
-            add_l("本益比 (PE)", "近 4 季財報（TTM）", f"{pe:.1f} 倍", 8, "估值便宜，具備價值重估空間")
-        elif pe <= 22:
-            add_l("本益比 (PE)", "近 4 季財報（TTM）", f"{pe:.1f} 倍", 4, "估值合理")
-        elif pe > 35:
-            add_l("本益比 (PE)", "近 4 季財報（TTM）", f"{pe:.1f} 倍", -7, "本益比偏高，需高成長支撐")
-    if roe is not None:
-        roe_pct = roe * 100
-        if roe_pct >= 15:
-            add_l("股東權益報酬率", "近 4 季財報（TTM）", f"{roe_pct:.1f}%", 8, "高資本回報率，公司賺錢效率優異")
-        elif roe_pct >= 10:
-            add_l("股東權益報酬率", "近 4 季財報（TTM）", f"{roe_pct:.1f}%", 4, "獲利表現穩健")
-        else:
-            add_l("股東權益報酬率", "近 4 季財報（TTM）", f"{roe_pct:.1f}%", -5, "獲利效率偏低")
-
+    # 6. 反向利用市場情緒（別人恐懼我貪婪：RSI 超賣買點）與長期波動穩健度
     rsi = float(latest["RSI14"])
     if rsi <= 42:
-        add_l("RSI(14) 買點", "近 14 交易日情緒", f"{rsi:.1f}", 8, "市場情緒偏冷，長線分批低接好時機")
+        add_l("RSI(14) 逆向買點", "別人恐懼我貪婪（14日）", f"{rsi:.1f}", 7, "市場情緒偏冷，巴菲特式分批低接良機")
     elif rsi <= 60:
-        add_l("RSI(14) 買點", "近 14 交易日情緒", f"{rsi:.1f}", 4, "情緒平穩，按紀律定期定額")
+        add_l("RSI(14) 逆向買點", "情緒溫度（14日）", f"{rsi:.1f}", 3, "情緒平穩，按紀律定期定額")
     elif rsi >= 75:
-        add_l("RSI(14) 買點", "近 14 交易日情緒", f"{rsi:.1f}", -8, "市場過熱，暫停單筆加碼")
-    else:
-        add_l("RSI(14) 買點", "近 14 交易日情緒", f"{rsi:.1f}", 0, "中性偏強")
+        add_l("RSI(14) 逆向買點", "別人貪婪我恐懼（14日）", f"{rsi:.1f}", -7, "市場過熱，暫停單筆追價")
 
     ann_vol = float(df["Close"].pct_change().tail(60).std() * np.sqrt(252) * 100)
     if pd.notna(ann_vol):
         if ann_vol <= 22:
-            add_l("年化波動穩健度", "近 60 交易日（一季）", f"{ann_vol:.1f}%", 8, "走勢抗震穩健，長抱心態最穩")
+            add_l("年化波動穩健度", "長期持有體驗（60日）", f"{ann_vol:.1f}%", 6, "走勢抗震穩健，適合長期複利持有")
         elif ann_vol >= 45:
-            add_l("年化波動穩健度", "近 60 交易日（一季）", f"{ann_vol:.1f}%", -6, "股性洗刷劇烈，長線務必控管倉位比例")
-        else:
-            add_l("年化波動穩健度", "近 60 交易日（一季）", f"{ann_vol:.1f}%", 2, "波動屬一般股票正常區間")
+            add_l("年化波動穩健度", "長期持有體驗（60日）", f"{ann_vol:.1f}%", -5, "股性劇烈震盪，務必控管倉位")
 
     long_score = int(max(0, min(100, round(l_score))))
 
     if long_score >= 76:
-        long_action = "💎 強烈推薦（黃金分批低接）"
+        long_action = "💎 強烈推薦（符合巴菲特價值＆黃金低接區）"
     elif long_score >= 64:
-        long_action = "🌱 推薦存股（適合定期定額）"
+        long_action = "🌱 推薦長抱（體質穩健，適合定期定額）"
     elif long_score >= 50:
-        long_action = "⚖️ 中性持有（逢回再加碼）"
+        long_action = "⚖️ 中性持有（等待更佳安全邊際）"
     else:
-        long_action = "⚠️ 暫緩長線（位階高或偏弱）"
+        long_action = "⚠️ 暫緩長線（估值偏高或體質／位階偏弱）"
 
     total_score = int(round(short_score * 0.5 + long_score * 0.5))
 
@@ -1219,9 +1478,11 @@ def analyze_stock(
         "long_score": long_score,
         "long_action": long_action,
         "long_details": l_details,
+        "buffett_pass_list": buffett_pass_list,
         "total_score": total_score,
         "zones": zones,
         "prob_5d": prob_5d,
+        "tomorrow_pred": tomorrow_pred,
         "dyn_weights": dyn_weights,
     }
 
@@ -1265,9 +1526,9 @@ def plot_prob_bar(up_prob: float, down_prob: float):
     return fig
 
 
-def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
-    df_plot = df.tail(90).copy()
-    dates = df_plot.index.strftime("%m/%d")
+def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict, tomorrow_pred: dict = None):
+    df_plot = df.tail(85).copy()
+    dates = list(df_plot.index.strftime("%m/%d"))
     vol_colors = [
         "#ef5350" if c >= o else "#26a69a"
         for c, o in zip(df_plot["Close"], df_plot["Open"])
@@ -1281,6 +1542,7 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
         row_heights=[0.74, 0.26],
     )
 
+    # 歷史 K 線（台股紅漲綠跌）
     fig.add_trace(
         go.Candlestick(
             x=dates,
@@ -1288,7 +1550,7 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
             high=df_plot["High"],
             low=df_plot["Low"],
             close=df_plot["Close"],
-            name="K線",
+            name="歷史K線",
             increasing_line_color="#ef5350",
             decreasing_line_color="#26a69a",
         ),
@@ -1296,6 +1558,7 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
         col=1,
     )
 
+    # 布林通道
     if df_plot["BB_UP"].notna().any():
         fig.add_trace(
             go.Scatter(
@@ -1320,6 +1583,7 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
             col=1,
         )
 
+    # 均線
     for col, color, name in [
         ("MA5", "#ff9800", "MA5"),
         ("MA20", "#2196f3", "MA20"),
@@ -1338,13 +1602,105 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
                 col=1,
             )
 
+    # === 明日 K 線預測標記（小漲/大漲/小跌/大跌/持平/漲停/跌停） ===
+    y_min_all = float(df_plot["Low"].min())
+    y_max_all = float(df_plot["High"].max())
+
+    if tomorrow_pred:
+        next_x = "明日預測"
+        p_open = tomorrow_pred["pred_open"]
+        p_high = tomorrow_pred["pred_high"]
+        p_low = tomorrow_pred["pred_low"]
+        p_close = tomorrow_pred["pred_close"]
+        p_color = tomorrow_pred["color"]
+        p_label = tomorrow_pred["label"]
+        p_chg = tomorrow_pred["pred_chg_pct"]
+        p_dir = tomorrow_pred["direction"]
+
+        # 1. 在最後一根 K 棒右側畫出「明日預測模擬 K 棒」
+        fig.add_trace(
+            go.Candlestick(
+                x=[next_x],
+                open=[p_open],
+                high=[p_high],
+                low=[p_low],
+                close=[p_close],
+                name=f"明日預測({tomorrow_pred['short_tag']})",
+                increasing=dict(
+                    line=dict(color="#ef5350", width=2),
+                    fillcolor="rgba(239, 83, 80, 0.35)",
+                ),
+                decreasing=dict(
+                    line=dict(color="#26a69a", width=2),
+                    fillcolor="rgba(38, 166, 154, 0.35)",
+                ),
+                showlegend=True,
+            ),
+            row=1,
+            col=1,
+        )
+
+        # 2. 在預測 K 棒上方／下方加上醒目圖形標記點
+        if p_dir == "up":
+            marker_y = p_high * 1.006
+            ay_shift = -34
+        elif p_dir == "down":
+            marker_y = p_low * 0.994
+            ay_shift = 34
+        else:
+            marker_y = p_close
+            ay_shift = -32
+
+        fig.add_trace(
+            go.Scatter(
+                x=[next_x],
+                y=[marker_y],
+                mode="markers",
+                name=f"預測標記：{tomorrow_pred['short_tag']}",
+                marker=dict(
+                    symbol=tomorrow_pred["symbol_shape"],
+                    size=15,
+                    color=p_color,
+                    line=dict(color="white", width=1.5),
+                ),
+                showlegend=False,
+            ),
+            row=1,
+            col=1,
+        )
+
+        # 3. 加上帶背景色塊的預測文字標籤（清楚顯示 小漲/大漲/小跌/大跌/持平/漲停/跌停 與目標價）
+        fig.add_annotation(
+            x=next_x,
+            y=marker_y,
+            text=f"<b>{p_label} ({p_chg:+.1f}%)<br>預估 {p_close}</b>",
+            showarrow=True,
+            arrowhead=2,
+            arrowsize=1.1,
+            arrowwidth=1.6,
+            arrowcolor=p_color,
+            ax=-36,
+            ay=ay_shift,
+            bgcolor=p_color,
+            bordercolor="white",
+            borderwidth=1.2,
+            borderpad=4,
+            font=dict(color="white", size=11),
+            row=1,
+            col=1,
+        )
+
+        y_min_all = min(y_min_all, p_low * 0.985)
+        y_max_all = max(y_max_all, p_high * 1.015)
+
+    # 關鍵價位參考線
     fig.add_hline(
         y=zones["tp1"],
         line_dash="dash",
         line_color="#ef5350",
-        line_width=1.2,
+        line_width=1.1,
         annotation_text=f"出手參考 {zones['tp1']}",
-        annotation_position="top right",
+        annotation_position="top left",
         row=1,
         col=1,
     )
@@ -1352,9 +1708,9 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
         y=zones["short_entry_high"],
         line_dash="dash",
         line_color="#ff9800",
-        line_width=1.2,
+        line_width=1.1,
         annotation_text=f"入手參考 {zones['short_entry_high']}",
-        annotation_position="bottom right",
+        annotation_position="bottom left",
         row=1,
         col=1,
     )
@@ -1362,23 +1718,27 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
         y=zones["stop_loss"],
         line_dash="dot",
         line_color="#26a69a",
-        line_width=1.2,
+        line_width=1.1,
         annotation_text=f"停損防守 {zones['stop_loss']}",
-        annotation_position="bottom left",
+        annotation_position="bottom right",
         row=1,
         col=1,
     )
 
+    # 成交量柱狀圖
     fig.add_trace(
         go.Bar(x=dates, y=df_plot["Volume"], name="成交量", marker_color=vol_colors, showlegend=False),
         row=2,
         col=1,
     )
 
+    y_pad = (y_max_all - y_min_all) * 0.08
+    fig.update_yaxes(range=[max(0.01, y_min_all - y_pad), y_max_all + y_pad], row=1, col=1)
+
     fig.update_layout(
         title=title,
-        height=490,
-        margin=dict(l=8, r=8, t=42, b=10),
+        height=520,
+        margin=dict(l=8, r=12, t=44, b=10),
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
         dragmode=False,
@@ -1391,7 +1751,7 @@ def plot_advanced_kline(df: pd.DataFrame, title: str, zones: dict):
 # ================= 主畫面介面 =================
 h1, h2 = st.columns([4, 1])
 with h1:
-    st.title("📈 台股每日排行與 5 日漲跌機率評估系統")
+    st.title("📈 台股巴菲特價值＆明日 K 線預測系統")
 with h2:
     if st.button("🔄 更新即時資料", use_container_width=True):
         st.cache_data.clear()
@@ -1399,7 +1759,7 @@ with h2:
 
 tab_daily, tab_single, tab_watch, tab_vol = st.tabs([
     "📅 每日台股全市場排行",
-    "🎯 個股診斷＆5日漲跌率",
+    "🎯 個股診斷＆明日K線標記",
     "⭐ 自選股短長線排行",
     "📊 全市場成交量＆資金排行",
 ])
@@ -1454,13 +1814,13 @@ with tab_daily:
             st.dataframe(top_gain[cols_daily], use_container_width=True, hide_index=True)
 
         st.divider()
-        st.markdown("#### 🔍 針對「今日綜合強勢 Top 20」自動套用族群與時機動態比重，計算 5 日漲跌機率＆買賣價")
-        if st.button("⚡ 一鍵深度計算今日 Top 20（自動動態比重）", type="primary", use_container_width=True):
+        st.markdown("#### 🔍 針對「今日綜合強勢 Top 20」計算明日走勢標記、5日漲跌機率＆買賣價")
+        if st.button("⚡ 一鍵深度計算今日 Top 20（含明日預測與動態比重）", type="primary", use_container_width=True):
             top20_df = liquid_df.sort_values(["每日綜合分", "成交金額(億)"], ascending=False).head(20)
             top20_codes = tuple(top20_df["代號"].tolist())
             name_pairs = tuple(zip(top20_df["代號"], top20_df["名稱"]))
 
-            with st.spinner("正在抓取付息、15個月K線並自動判定各檔族群動態比重..."):
+            with st.spinner("正在抓取歷史 K 線與計算明日預測標記..."):
                 batch_top20 = fetch_batch_scan(top20_codes, name_pairs)
                 deep_rows = []
                 for c in top20_codes:
@@ -1470,22 +1830,22 @@ with tab_daily:
                     r = analyze_stock(d, macro_pulse=macro_pulse)
                     z = r["zones"]
                     p5 = r["prob_5d"]
+                    tm = r["tomorrow_pred"]
                     dw = r["dyn_weights"]
                     deep_rows.append(
                         {
                             "代號": r["code"],
                             "名稱": r["name"],
-                            "自動族群": dw["group_name"],
-                            "K線:消息比重": dw["short_ratio"],
                             "收盤價": r["close"],
-                            "漲跌(%)": r["chg_pct"],
+                            "明日預測": f"{tm['label']} ({tm['pred_chg_pct']:+.1f}%)",
+                            "明日預估價": tm["pred_close"],
                             "5日上升率(%)": p5["up_prob"],
-                            "5日下跌率(%)": p5["down_prob"],
                             "短線分": r["short_score"],
                             "推薦入手區": f"{z['short_entry_low']}~{z['short_entry_high']}",
                             "推薦出手價": z["tp1"],
                             "紀律停損價": z["stop_loss"],
                             "長線分": r["long_score"],
+                            "K線:消息比重": dw["short_ratio"],
                         }
                     )
                 if deep_rows:
@@ -1498,7 +1858,7 @@ with tab_daily:
                 hide_index=True,
             )
 
-# ----------------- Tab 2: 個股深度診斷與 5 日漲跌率 -----------------
+# ----------------- Tab 2: 個股深度診斷與明日 K 線標記 -----------------
 with tab_single:
     code_input = st.text_input(
         "輸入台股／ETF／美股代號（例如：2330、00878、0050、2603、2881、NVDA）",
@@ -1511,7 +1871,7 @@ with tab_single:
         if not daily_df.empty and clean_c in set(daily_df["代號"]):
             name_hint = daily_df.loc[daily_df["代號"] == clean_c, "名稱"].iloc[0]
 
-        with st.spinner("正在整合 K 線趨勢、當天全球／個股新聞並自動判定族群動態比重..."):
+        with st.spinner("正在整合 K 線指標、巴菲特基本面與當天全球消息..."):
             stock_data = fetch_stock_data(code_input, name_hint=name_hint)
             s_name = stock_data["name"] if stock_data else (name_hint or clean_c)
             stock_news, stock_news_score = fetch_stock_news(clean_c, s_name)
@@ -1527,29 +1887,40 @@ with tab_single:
             )
             z = res["zones"]
             p5 = res["prob_5d"]
+            tm = res["tomorrow_pred"]
             dw = res["dyn_weights"]
 
             st.subheader(f"{res['name']}（{res['symbol']}） ｜ 資料日期：{res['date']}")
 
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("最新收盤／成交價", f"{res['close']}", f"{res['chg_pct']:+.2f}%")
-            c2.metric("🔥 短線評分（1~20日）", f"{res['short_score']} / 100")
-            c3.metric("💎 長線評分（60~250日）", f"{res['long_score']} / 100")
-            c4.metric("今日量比（對5日均量）", f"{res['vol_ratio']}x", f"{res['vol_lots']:,} 張")
+            c2.metric("🔮 明日預測標記", tm["label"], f"{tm['pred_chg_pct']:+.2f}%（預估 {tm['pred_close']}）")
+            c3.metric("🔥 短線評分（1~20日）", f"{res['short_score']} / 100")
+            c4.metric("💎 長線評分（巴菲特價值）", f"{res['long_score']} / 100")
 
-            # === 未來 5 個交易日上升率 vs 下跌率評估（含自動動態比重顯示） ===
+            # === K 線圖（最右側直接標註明日 小漲/大漲/小跌/大跌/持平/漲停/跌停 模擬 K 棒與標籤） ===
+            fig = plot_advanced_kline(
+                stock_data["df"],
+                f"{res['name']}（{res['symbol']}）K 線走勢與【明日預測：{tm['label']}】標記",
+                z,
+                tomorrow_pred=tm,
+            )
+            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+            st.caption(f"🔮 **明日 K 線預測依據**：{tm['reason_summary']}（預估明日區間：{tm['pred_low']} ～ {tm['pred_high']}）")
+
+            # === 未來 5 個交易日上升率 vs 下跌率評估 ===
             st.markdown("### 🎲 未來 5 個交易日上升率 vs 下跌率評估（自動動態比重）")
             st.caption(
                 f"🤖 **自動判定族群**：`{dw['group_name']}` ｜ "
                 f"**自動偵測時機**：{dw['timing_label']} ｜ "
-                f"**目前套用比重（K線趨勢 ： 全球消息）**：**`{dw['ratio_text']}`**"
+                f"**套用比重（K線 ： 全球消息）**：**`{dw['ratio_text']}`**"
             )
 
             pb1, pb2, pb3, pb4 = st.columns(4)
             pb1.metric("📈 5日上升率", f"{p5['up_prob']:.1f}%", f"大漲(>3%)機率 {p5['strong_up_prob']:.1f}%")
             pb2.metric("📉 5日下跌率", f"{p5['down_prob']:.1f}%", f"急跌(<-3%)機率 {p5['strong_down_prob']:.1f}%", delta_color="inverse")
-            pb3.metric(f"K線趨勢勝率（權重 {int(dw['tech_weight']*100)}%）", f"{p5['tech_prob']:.1f}%", f"相似型態勝率 {p5['hist_win_rate']:.1f}%")
-            pb4.metric(f"全球＆消息傾向（權重 {int(dw['global_weight']*100)}%）", f"{p5['global_prob']:.1f}%", f"全球指數分 {p5['macro_score']:+.1f}")
+            pb3.metric(f"K線趨勢勝率（{int(dw['tech_weight']*100)}%）", f"{p5['tech_prob']:.1f}%", f"相似型態勝率 {p5['hist_win_rate']:.1f}%")
+            pb4.metric(f"全球＆消息傾向（{int(dw['global_weight']*100)}%）", f"{p5['global_prob']:.1f}%", f"全球指數分 {p5['macro_score']:+.1f}")
 
             st.plotly_chart(plot_prob_bar(p5["up_prob"], p5["down_prob"]), use_container_width=True, config={"displayModeBar": False})
             st.warning(f"**5 日機率綜合研判：{p5['verdict']}** ｜ 預期 5 日波動區間：約 **{p5['expected_5d_ret'] - p5['sigma_5d']:+.1f}% ～ {p5['expected_5d_ret'] + p5['sigma_5d']:+.1f}%**")
@@ -1578,15 +1949,17 @@ with tab_single:
                     else:
                         st.caption("近兩日無重大個股獨立新聞，消息面採中性權重。")
 
-                if p5["tech_notes"]:
-                    st.markdown("**📐 K 線趨勢加減機率明細：** " + " ｜ ".join(p5["tech_notes"]))
-
+            # 短線與長線操作推薦卡 + 巴菲特護城河標籤
             rec1, rec2 = st.columns(2)
             with rec1:
                 st.info(f"**短線操作推薦：{res['short_action']}**")
             with rec2:
                 st.success(f"**長線操作推薦：{res['long_action']}**")
 
+            if res["buffett_pass_list"]:
+                st.caption("🏛️ **已通過的巴菲特價值心法指標**：" + " ｜ ".join(f"✅ {x}" for x in res["buffett_pass_list"]))
+
+            # 推薦入手價、出手價與高低點區間預測
             st.markdown("### 💰 推薦入手價／出手價 ＆ 高低點區間預測")
             p_col1, p_col2 = st.columns(2)
 
@@ -1601,19 +1974,16 @@ with tab_single:
                 st.dataframe(short_plan_df, use_container_width=True, hide_index=True)
 
             with p_col2:
-                st.markdown("**🛡️ 長線布局與高低點區間預估（半年～1 年）**")
+                st.markdown("**🛡️ 長線巴菲特安全邊際與區間預估**")
                 long_plan_df = pd.DataFrame([
                     {"項目": "預估短線區間（5日）", "參考價位": f"低 {z['short_pred_low']} ～ 高 {z['short_pred_high']}", "模型依據": f"ATR({z['atr']}) + 樞紐點模型"},
                     {"項目": "預估波段區間（20日）", "參考價位": f"低 {z['swing_pred_low']} ～ 高 {z['swing_pred_high']}", "模型依據": "布林通道 + 20日高低位階"},
-                    {"項目": "長線分批入手價", "參考價位": f"首批 {z['long_entry_1']} ／ 甜甜價 {z['long_entry_2']}", "模型依據": "季線／年線與斐波那契回撤支撐"},
+                    {"項目": "長線分批入手價", "參考價位": f"首批 {z['long_entry_1']} ／ 甜甜價 {z['long_entry_2']}", "模型依據": "季線／年線與斐波那契安全邊際"},
                     {"項目": "長線獲利出手區", "參考價位": f"{z['long_exit']} 以上", "模型依據": f"年線過熱區（目前52週位階 {z['pos_52w']}%）"},
                 ])
                 st.dataframe(long_plan_df, use_container_width=True, hide_index=True)
 
-            fig = plot_advanced_kline(stock_data["df"], f"{res['name']}（{res['symbol']}）近 90 交易日走勢與價位參考", z)
-            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-
-            d_tab1, d_tab2 = st.tabs(["📋 短線加減分明細（含觀察週期）", "📋 長線加減分明細（含觀察週期）"])
+            d_tab1, d_tab2 = st.tabs(["📋 短線加減分明細", "🏛️ 長線巴菲特價值加減分明細"])
             with d_tab1:
                 st.dataframe(pd.DataFrame(res["short_details"]), use_container_width=True, hide_index=True)
             with d_tab2:
@@ -1621,14 +1991,14 @@ with tab_single:
 
 # ----------------- Tab 3: 自選股短長線排行 -----------------
 with tab_watch:
-    st.markdown("自訂你個人的核心自選股清單，系統會依每檔股票所屬族群與當天盤勢自動套用動態比重：")
+    st.markdown("自訂你個人的核心自選股清單，一鍵算出明日預測標記、5 日上升率與短長線分數：")
     custom_list = st.text_area(
         "自選股清單（用逗號分隔）",
         value=", ".join(DEFAULT_STOCK_MAP.keys()),
         height=90,
     )
 
-    if st.button("🚀 掃描我的自選股排行（自動動態比重）", type="primary", use_container_width=True):
+    if st.button("🚀 掃描我的自選股排行（含明日預測標記）", type="primary", use_container_width=True):
         codes = tuple(
             dict.fromkeys(
                 c.strip()
@@ -1641,22 +2011,23 @@ with tab_watch:
             sub_names = daily_df[daily_df["代號"].isin(codes)]
             name_pairs = tuple(zip(sub_names["代號"], sub_names["名稱"]))
 
-        with st.spinner(f"正在掃描 {len(codes)} 檔自選股並自動分配族群與時機比重..."):
+        with st.spinner(f"正在掃描 {len(codes)} 檔自選股並計算明日 K 線預測..."):
             batch_data = fetch_batch_scan(codes, name_pairs)
             rows = []
             for code, d in batch_data.items():
                 r = analyze_stock(d, macro_pulse=macro_pulse)
                 z = r["zones"]
                 p5 = r["prob_5d"]
+                tm = r["tomorrow_pred"]
                 dw = r["dyn_weights"]
                 rows.append(
                     {
                         "代號": r["code"],
                         "名稱": r["name"],
-                        "自動族群": dw["group_name"],
-                        "K線:消息比重": dw["short_ratio"],
                         "最新價": r["close"],
                         "漲跌(%)": r["chg_pct"],
+                        "明日預測": f"{tm['label']} ({tm['pred_chg_pct']:+.1f}%)",
+                        "明日預估價": tm["pred_close"],
                         "5日上升率(%)": p5["up_prob"],
                         "5日下跌率(%)": p5["down_prob"],
                         "短線分": r["short_score"],
@@ -1668,6 +2039,7 @@ with tab_watch:
                         "推薦出手": z["tp1"],
                         "紀律停損": z["stop_loss"],
                         "長線甜甜價": z["long_entry_2"],
+                        "K線:消息比重": dw["short_ratio"],
                         "量比": r["vol_ratio"],
                         "成交張數": r["vol_lots"],
                     }
@@ -1681,14 +2053,14 @@ with tab_watch:
     if "df_rank" in st.session_state:
         df_rank = st.session_state["df_rank"]
         r_tab1, r_tab2, r_tab3, r_tab4 = st.tabs([
-            "📈 5日上升率排行",
+            "🔮 明日預測＆5日上升率",
             "🔥 短線推薦排行",
-            "💎 長線推薦排行",
+            "💎 長線價值排行",
             "🏆 綜合總分排行",
         ])
 
         with r_tab1:
-            cols_p = ["代號", "名稱", "自動族群", "K線:消息比重", "最新價", "漲跌(%)", "5日上升率(%)", "5日下跌率(%)", "推薦入手", "推薦出手", "紀律停損"]
+            cols_p = ["代號", "名稱", "最新價", "明日預測", "明日預估價", "5日上升率(%)", "5日下跌率(%)", "推薦入手", "推薦出手", "紀律停損"]
             st.dataframe(
                 df_rank.sort_values("5日上升率(%)", ascending=False)[cols_p],
                 use_container_width=True,
@@ -1696,7 +2068,7 @@ with tab_watch:
             )
 
         with r_tab2:
-            cols_s = ["代號", "名稱", "最新價", "漲跌(%)", "短線分", "5日上升率(%)", "K線:消息比重", "短線建議", "推薦入手", "推薦出手", "紀律停損"]
+            cols_s = ["代號", "名稱", "最新價", "明日預測", "短線分", "5日上升率(%)", "短線建議", "推薦入手", "推薦出手", "紀律停損"]
             st.dataframe(
                 df_rank.sort_values(["短線分", "5日上升率(%)"], ascending=False)[cols_s],
                 use_container_width=True,
@@ -1704,7 +2076,7 @@ with tab_watch:
             )
 
         with r_tab3:
-            cols_l = ["代號", "名稱", "自動族群", "最新價", "漲跌(%)", "長線分", "長線建議", "長線甜甜價", "推薦出手"]
+            cols_l = ["代號", "名稱", "最新價", "漲跌(%)", "長線分", "長線建議", "長線甜甜價", "推薦出手"]
             st.dataframe(
                 df_rank.sort_values(["長線分", "總分"], ascending=False)[cols_l],
                 use_container_width=True,
@@ -1712,14 +2084,14 @@ with tab_watch:
             )
 
         with r_tab4:
-            cols_all = ["代號", "名稱", "總分", "短線分", "長線分", "5日上升率(%)", "K線:消息比重", "最新價", "漲跌(%)", "短線建議"]
+            cols_all = ["代號", "名稱", "總分", "短線分", "長線分", "明日預測", "5日上升率(%)", "最新價", "漲跌(%)"]
             st.dataframe(
                 df_rank.sort_values("總分", ascending=False)[cols_all],
                 use_container_width=True,
                 hide_index=True,
             )
     else:
-        st.info("👆 點擊上方按鈕，即可產生自選股的 5 日上升率、短線、長線與總分排行榜。")
+        st.info("👆 點擊上方按鈕，即可產生自選股的明日預測標記、5 日上升率與短長線排行榜。")
 
 # ----------------- Tab 4: 全市場成交量＆資金排行 -----------------
 with tab_vol:
@@ -1755,7 +2127,7 @@ with tab_vol:
 
     with v_tab3:
         if "df_rank" in st.session_state:
-            cols_v = ["代號", "名稱", "最新價", "漲跌(%)", "量比", "成交張數", "5日上升率(%)", "K線:消息比重"]
+            cols_v = ["代號", "名稱", "最新價", "明日預測", "量比", "成交張數", "5日上升率(%)"]
             st.dataframe(
                 st.session_state["df_rank"].sort_values("量比", ascending=False)[cols_v],
                 use_container_width=True,
@@ -1764,4 +2136,4 @@ with tab_vol:
         else:
             st.info("請先到「⭐ 自選股短長線排行」按一次掃描，即可查看自選股爆量倍數排行。")
 
-st.caption("⚠️ 免責聲明：本系統所有評分、5 日漲跌機率、高低點預估與進出價位均由公開歷史價格、技術指標與新聞關鍵字模型推算，僅供量化研究與紀律輔助參考，投資前請務必獨立評估並嚴格控管風險。")
+st.caption("⚠️ 免責聲明：本系統所有評分、巴菲特價值指標、明日 K 線預測標記與進出價位均由公開歷史價格、技術指標與新聞關鍵字模型推算，僅供量化研究與紀律輔助參考，投資前請務必獨立評估並嚴格控管風險。")
